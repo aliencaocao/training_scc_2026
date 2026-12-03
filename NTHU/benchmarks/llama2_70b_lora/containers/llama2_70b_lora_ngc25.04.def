@@ -1,0 +1,84 @@
+# Apptainer build of NVIDIA's MLPerf Training v5.0 llama2_70b_lora environment.
+#
+# A line-for-line translation of
+#   mlcommons/training_results_v5.0
+#     NVIDIA/benchmarks/llama2_70b_lora/implementations/tyche_ngpu8_ngc25.04_nemo/Dockerfile
+# which is also what Krai's v6.0 GH200 submission (Isambard-AI Phase 2, 10/10
+# runs converged in 28-33 min on 8x GH200) says it is based on. Their own image,
+# docker.io/krai4ai/mlperf-nvidia:llama2_70b_lora-pyt, is not public.
+#
+# Differences from the Dockerfile, all deliberate:
+#   * NeMo and Megatron-LM are cloned into /opt, not /workspace/ft-llm, so the
+#     benchmark code can be bind-mounted at /workspace/ft-llm from the host and
+#     edited without rebuilding.
+#   * The benchmark code itself is not baked in (the Dockerfile's ADD .).
+#   * TE_REVISION=SKIP in the Dockerfile, i.e. the TE the NGC image ships is
+#     used; there is nothing to translate.
+#
+# Build on an aarch64 compute node, without root:
+#   scripts/build_container.sh
+Bootstrap: docker
+From: nvcr.io/nvidia/pytorch:25.04-py3
+
+%post
+    set -e
+    # NVIDIA's Dockerfile sets PIP_CONSTRAINT="" here. When it was built (April
+    # 2025) that was harmless; today NeMo 25.04's unpinned dependencies resolve
+    # to a newer PyPI torch built for CUDA 13 (cuda-toolkit==13.0.3), which
+    # replaces the NGC image's own torch and breaks Transformer Engine with it.
+    # Pin every package the image's torch stack consists of to the version the
+    # image ships, and let everything else resolve freely.
+    pip list --format=freeze 2>/dev/null \
+      | grep -iE '^(torch|torchvision|torchaudio|triton|transformer[-_]engine|apex|flash[-_]attn|pytorch-triton|nvidia-dali|nvidia-modelopt|cudf|cupy|numpy|lightning-thunder|nvfuser|torch-tensorrt|tensorrt)==' \
+      > /opt/ngc-pins.txt
+    cat /opt/ngc-pins.txt
+    export PIP_CONSTRAINT=/opt/ngc-pins.txt
+    git config --global user.name "a"
+    git config --global user.email "a"
+
+    pip install numcodecs==0.13.1
+
+    # NeMo
+    cd /opt
+    git clone https://github.com/NVIDIA/NeMo.git
+    cd NeMo
+    git checkout 25.04-alpha.rc1
+    git rev-parse HEAD > /NEMO_COMMIT_HASH.env
+    pip install -e ".[nlp]"
+
+    # Megatron-core
+    cd /opt
+    pip uninstall -y megatron-core || true
+    git clone https://github.com/NVIDIA/Megatron-LM Megatron-LM
+    cd Megatron-LM
+    git checkout 25.04-alpha.rc1
+    git rev-parse HEAD > /MCORE_COMMIT_HASH.env
+    pip install .
+    cd megatron/core/datasets
+    make
+
+    # "fix opencc"
+    apt-get update
+    apt-get install -y --no-install-recommends libopencc-dev
+    rm -rf /var/lib/apt/lists/*
+
+    # NeMo's Chinese text-normalisation module does `from pangu import spacing`,
+    # which pangu renamed in 5.0.0; importing nemo.collections.nlp fails
+    # without this. (The same pin the native Llama3.1-8B build needed.)
+    pip install "pangu==4.0.6.1"
+
+    # requirements.txt of the v5.0 implementation
+    pip install \
+        "git+https://github.com/mlcommons/logging.git@5.0.0-rc2" \
+        "git+https://github.com/NVIDIA/mlperf-common.git@09933674798d1029f7a123332004ca19e82f26ca" \
+        "git+https://github.com/NVIDIA/NeMo-Run.git@cd132d7d383283fb94c617b4d6d92b8bf8bc8875"
+
+    python -c "import torch, transformer_engine, nemo, megatron.core; print('torch', torch.__version__, 'TE', transformer_engine.__version__, 'nemo', nemo.__version__)" | tee /STACK_VERSIONS.txt
+    # Fail the build rather than ship an image whose torch was silently swapped.
+    python -c "import torch, sys; sys.exit(0 if 'nv' in torch.__version__ else 'torch was replaced: ' + torch.__version__)"
+
+%environment
+    export PYTHONPATH="${PYTHONPATH}:/opt/Megatron-LM"
+
+%labels
+    Source mlcommons/training_results_v5.0 NVIDIA tyche_ngpu8_ngc25.04_nemo Dockerfile
